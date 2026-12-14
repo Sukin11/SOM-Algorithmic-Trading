@@ -1,5 +1,5 @@
 """
-data.py  —  Phase 1: Data Engineering Pipeline
+data.py — Phase 1: Data Engineering Pipeline
 -----------------------------------------------
 Responsibilities
     1. Convert raw prices → daily percentage returns.
@@ -7,6 +7,9 @@ Responsibilities
     3. Align each window with its T+1 forward return (target).
     4. Z-score standardise using a scaler fitted on training data only.
     5. Persist the scaler so Phase 3 (live inference) uses identical scaling.
+
+The chronological split uses a purge gap so that the forward-return targets
+in the training set do not overlap with the feature period of the test set.
 """
 
 from __future__ import annotations
@@ -26,13 +29,13 @@ class DataEngineer:
     """
     Phase-1 data engineering for the SOM trading pipeline.
 
-    The scaler is *fitted on training windows only* and must be reused
+    The scaler is fitted on training windows only and must be reused
     (never re-fitted) when processing live data in Phase 3.
 
     Parameters
     ----------
     window_size : int
-        Number of days in each feature window.
+        Number of daily returns in each feature window.
 
     Attributes
     ----------
@@ -40,23 +43,20 @@ class DataEngineer:
         Fitted after :meth:`fit_transform` is called.
     is_fitted : bool
         True once :meth:`fit_transform` has been called successfully.
-
-    Examples
-    --------
-    >>> de = DataEngineer(window_size=30)
-    >>> X_train, y_train, X_test, y_test = de.fit_transform(prices, train_ratio=0.8)
-    >>> live_vec = de.transform_live(live_prices[-31:])
     """
 
     def __init__(self, window_size: int = 30) -> None:
+        if not isinstance(window_size, (int, np.integer)) or isinstance(window_size, bool):
+            raise TypeError("window_size must be an integer.")
         if window_size < 2:
             raise ValueError("window_size must be >= 2.")
-        self.window_size = window_size
+
+        self.window_size = int(window_size)
         self.scaler: Optional[StandardScaler] = None
         self.is_fitted: bool = False
 
     # ------------------------------------------------------------------ #
-    #  Public API                                                          #
+    #  Public API                                                        #
     # ------------------------------------------------------------------ #
 
     def fit_transform(
@@ -65,15 +65,16 @@ class DataEngineer:
         train_ratio: float = 0.80,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """
-        Full Phase-1 pipeline: prices → scaled windows + forward returns.
+        Convert prices into scaled windows and aligned T+1 forward returns.
 
         Parameters
         ----------
         prices : np.ndarray, shape (T,)
             Raw daily closing prices in chronological order.
         train_ratio : float
-            Fraction of windows reserved for training; the rest become
-            the held-out test set.
+            Fraction of candidate windows used to determine the
+            chronological training boundary. A purge gap is then removed
+            from the end of the training segment.
 
         Returns
         -------
@@ -82,59 +83,94 @@ class DataEngineer:
         y_train : np.ndarray, shape (n_train,)
             T+1 forward returns aligned with X_train.
         X_test : np.ndarray, shape (n_test, window_size)
-            Standardised test feature windows (scaler NOT re-fitted).
+            Standardised test feature windows.
         y_test : np.ndarray, shape (n_test,)
             T+1 forward returns aligned with X_test.
+
+        Notes
+        -----
+        If the first test window starts at return index `split`, the final
+        retained training target is strictly before `split`. This prevents
+        a training target return from appearing in the first test feature
+        window. The intervening candidate windows are purged.
         """
         prices = self._validate_prices(prices)
+
+        if not np.isscalar(train_ratio) or not np.isfinite(train_ratio):
+            raise ValueError("train_ratio must be a finite number.")
+        if not 0.0 < train_ratio < 1.0:
+            raise ValueError("train_ratio must be strictly between 0 and 1.")
 
         returns = self._compute_returns(prices)
         X_raw, y = self._build_windows(returns)
 
+        # Establish the chronological boundary using all valid candidate
+        # windows. The windows between train_end and split are purged.
         split = int(len(X_raw) * train_ratio)
-        if split < 10:
+        train_end = split - self.window_size
+
+        if train_end < 10:
             raise ValueError(
-                f"Training set has only {split} windows — need at least 10. "
-                "Either reduce window_size or supply more data."
+                f"Only {train_end} training windows remain after purging. "
+                "At least 10 are required. Supply more data, reduce "
+                "window_size, or adjust train_ratio."
             )
 
-        X_train_raw, X_test_raw = X_raw[:split], X_raw[split:]
-        y_train, y_test = y[:split], y[split:]
+        if split >= len(X_raw):
+            raise ValueError(
+                "The test set is empty. Supply more data or increase train_ratio."
+            )
 
-        # Fit scaler on training data ONLY
+        X_train_raw = X_raw[:train_end]
+        y_train = y[:train_end]
+
+        X_test_raw = X_raw[split:]
+        y_test = y[split:]
+
+        if len(X_test_raw) == 0:
+            raise ValueError("The test set is empty after the chronological split.")
+
+        # Fit the scaler on training data ONLY.
         self.scaler = StandardScaler()
         X_train = self.scaler.fit_transform(X_train_raw)
         X_test = self.scaler.transform(X_test_raw)
 
         self.is_fitted = True
 
+        purged = split - train_end
         logger.info(
-            "DataEngineer fitted | prices=%d  windows=%d  "
-            "train=%d  test=%d",
-            len(prices), len(X_raw), len(X_train), len(X_test),
+            "DataEngineer fitted | prices=%d returns=%d windows=%d "
+            "train=%d purged=%d test=%d",
+            len(prices),
+            len(returns),
+            len(X_raw),
+            len(X_train),
+            purged,
+            len(X_test),
         )
+
         return X_train, y_train, X_test, y_test
 
     def transform_live(self, live_prices: np.ndarray) -> np.ndarray:
         """
-        Scale the most-recent window using the *training* scaler.
+        Scale the most-recent window using the training scaler.
 
         Parameters
         ----------
         live_prices : np.ndarray
-            At least ``window_size + 1`` recent closing prices so that
-            returns can be computed and one full window extracted.
+            At least ``window_size + 1`` recent closing prices.
 
         Returns
         -------
         np.ndarray, shape (1, window_size)
-            Single scaled feature vector ready for SOM inference.
+            Scaled feature vector ready for SOM inference.
         """
         self._check_fitted()
-        live_prices = self._validate_prices(live_prices, min_len=self.window_size + 1)
+        live_prices = self._validate_prices(
+            live_prices, min_len=self.window_size + 1
+        )
 
         returns = self._compute_returns(live_prices)
-        # Take the last window_size returns
         live_window = returns[-self.window_size:].reshape(1, -1)
         scaled = self.scaler.transform(live_window)
 
@@ -143,7 +179,7 @@ class DataEngineer:
 
     def get_returns(self, prices: np.ndarray) -> np.ndarray:
         """
-        Utility: compute percentage returns from a price series.
+        Compute simple percentage returns from a price series.
 
         Parameters
         ----------
@@ -157,7 +193,7 @@ class DataEngineer:
         return self._compute_returns(prices)
 
     # ------------------------------------------------------------------ #
-    #  Persistence                                                         #
+    #  Persistence                                                       #
     # ------------------------------------------------------------------ #
 
     def save_scaler(self, path: str | Path) -> None:
@@ -165,8 +201,10 @@ class DataEngineer:
         self._check_fitted()
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+
         with open(path, "wb") as fh:
             pickle.dump(self.scaler, fh)
+
         logger.info("Scaler saved → %s", path)
 
     def load_scaler(self, path: str | Path) -> None:
@@ -174,44 +212,55 @@ class DataEngineer:
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f"Scaler file not found: {path}")
+
         with open(path, "rb") as fh:
             self.scaler = pickle.load(fh)
+
         self.is_fitted = True
         logger.info("Scaler loaded ← %s", path)
 
     # ------------------------------------------------------------------ #
-    #  Internal helpers                                                    #
+    #  Internal helpers                                                  #
     # ------------------------------------------------------------------ #
 
     @staticmethod
     def _compute_returns(prices: np.ndarray) -> np.ndarray:
-        """r_t = (P_t - P_{t-1}) / P_{t-1}"""
+        """Calculate r_t = (P_t - P_{t-1}) / P_{t-1}."""
         return np.diff(prices) / prices[:-1]
 
     def _build_windows(
         self, returns: np.ndarray
     ) -> Tuple[np.ndarray, np.ndarray]:
         """
-        Slide a window of length ``window_size`` across *returns*.
+        Build all valid overlapping windows and their next-return targets.
 
-        Each window X_i maps to forward return y_i = returns[i + window_size],
-        which is the return on the day *after* the window ends.
+        For a return series of length L and window size ws:
+            X_i = [r_i, ..., r_(i+ws-1)]
+            y_i = r_(i+ws)
 
-        Window indices that cannot have a forward return (the last window)
-        are excluded, ensuring X and y are perfectly aligned.
+        There are L - ws valid windows because the final valid window ends
+        at return index L-2 and uses return L-1 as its target.
         """
+        returns = np.asarray(returns, dtype=float)
+        if returns.ndim != 1:
+            raise ValueError("returns must be a 1-D array.")
+
         ws = self.window_size
         L = len(returns)
-        # We need at least one return after the window → stop at L - ws - 1 + 1
-        n_windows = L - ws - 1  # last valid start index is L - ws - 2
+        n_windows = L - ws
+
         if n_windows <= 0:
             raise ValueError(
-                f"Not enough data to form even one window. "
-                f"Need > {ws + 1} returns, got {L}."
+                f"Not enough data to form a window and its T+1 target. "
+                f"Need at least {ws + 1} returns, got {L}."
             )
 
-        X = np.array([returns[i : i + ws] for i in range(n_windows)])
-        y = np.array([returns[i + ws] for i in range(n_windows)])
+        X = np.stack(
+            [returns[i:i + ws] for i in range(n_windows)],
+            axis=0,
+        )
+        y = returns[ws:].copy()
+
         return X, y
 
     @staticmethod
@@ -219,19 +268,21 @@ class DataEngineer:
         prices: np.ndarray, min_len: int = 3
     ) -> np.ndarray:
         prices = np.asarray(prices, dtype=float)
+
         if prices.ndim != 1:
             raise ValueError("prices must be a 1-D array.")
         if len(prices) < min_len:
             raise ValueError(
                 f"prices must have at least {min_len} elements, got {len(prices)}."
             )
+        if not np.all(np.isfinite(prices)):
+            raise ValueError("prices contain NaN or Inf values.")
         if np.any(prices <= 0):
             raise ValueError("All prices must be positive (> 0).")
-        if np.any(np.isnan(prices)) or np.any(np.isinf(prices)):
-            raise ValueError("prices contain NaN or Inf values.")
+
         return prices
 
-    def _check_fitted(self):
+    def _check_fitted(self) -> None:
         if not self.is_fitted or self.scaler is None:
             raise RuntimeError(
                 "DataEngineer is not fitted. Call fit_transform() first "

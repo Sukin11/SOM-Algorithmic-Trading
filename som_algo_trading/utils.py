@@ -127,57 +127,95 @@ def sharpe_ratio(returns: np.ndarray, periods_per_year: int = 252) -> float:
     """
     Annualised Sharpe ratio (risk-free rate = 0).
 
+    All periods must be retained, including periods with zero strategy
+    returns (for example, HOLD signals). Removing inactive periods would
+    overstate the strategy's return per unit of risk.
+
     Parameters
     ----------
     returns : np.ndarray
-        Daily strategy returns.
+        Chronological periodic strategy returns, including zero-return
+        periods when the strategy is not invested.
     periods_per_year : int
+        Number of return observations in one year (252 for daily trading).
 
     Returns
     -------
     float
+        Annualised Sharpe ratio. Returns NaN when fewer than two
+        observations are available or return volatility is zero.
     """
-    returns = np.asarray(returns, dtype=float)
-    if len(returns) == 0 or np.std(returns) == 0:
+    returns = np.asarray(returns, dtype=float).reshape(-1)
+    if not np.all(np.isfinite(returns)):
+        raise ValueError("returns must contain only finite values.")
+    if not isinstance(periods_per_year, (int, np.integer)) or periods_per_year <= 0:
+        raise ValueError("periods_per_year must be a positive integer.")
+    if len(returns) < 2:
         return float("nan")
-    return float(np.mean(returns) / np.std(returns) * np.sqrt(periods_per_year))
 
+    # Sample standard deviation (ddof=1); do not remove zero-return periods.
+    volatility = np.std(returns, ddof=1)
+    if not np.isfinite(volatility) or volatility == 0.0:
+        return float("nan")
+
+    return float(np.mean(returns) / volatility * np.sqrt(periods_per_year))
 
 def max_drawdown(equity_curve: np.ndarray) -> float:
     """
-    Maximum peak-to-trough drawdown of an equity curve.
+    Maximum peak-to-trough drawdown of a positive equity curve.
 
     Parameters
     ----------
     equity_curve : np.ndarray
-        Cumulative portfolio value (not returns).
+        Chronological cumulative portfolio values (not periodic returns),
+        normalised to an initial capital value of 1.0. The initial value is
+        included internally even though it is not stored in the input.
+        Observed values must be finite and strictly positive.
 
     Returns
     -------
     float
-        Drawdown expressed as a negative fraction, e.g. -0.25 for -25 %.
+        Maximum drawdown expressed as a negative fraction, e.g. -0.25
+        for -25 percent. Returns 0.0 for an empty curve.
     """
-    equity_curve = np.asarray(equity_curve, dtype=float)
-    peak = np.maximum.accumulate(equity_curve)
-    drawdown = (equity_curve - peak) / peak
-    return float(drawdown.min())
+    equity_curve = np.asarray(equity_curve, dtype=float).reshape(-1)
+    if not np.all(np.isfinite(equity_curve)):
+        raise ValueError("equity_curve must contain only finite values.")
+    if np.any(equity_curve <= 0.0):
+        raise ValueError("equity_curve values must be strictly positive.")
+    if len(equity_curve) == 0:
+        return 0.0
 
+    # Include initial capital as the first peak. ``cumulative_returns``
+    # stores one equity observation per return period, so its first value
+    # is already post-return and may be below the starting value of 1.0.
+    equity_with_initial = np.concatenate(([1.0], equity_curve))
+    peak = np.maximum.accumulate(equity_with_initial)
+    drawdown = (equity_with_initial - peak) / peak
+    return float(np.min(drawdown))
 
 def cumulative_returns(returns: np.ndarray) -> np.ndarray:
     """
-    Convert a series of daily returns to a cumulative equity curve
-    starting at 1.0.
+    Convert periodic simple returns to a cumulative equity curve starting
+    at 1.0. A zero return therefore leaves equity unchanged.
 
     Parameters
     ----------
     returns : np.ndarray
+        Chronological simple returns. Each return must be finite and
+        greater than or equal to -1.0.
 
     Returns
     -------
     np.ndarray
+        Cumulative equity values, one per input return observation.
     """
-    return np.cumprod(1 + np.asarray(returns, dtype=float))
-
+    returns = np.asarray(returns, dtype=float).reshape(-1)
+    if not np.all(np.isfinite(returns)):
+        raise ValueError("returns must contain only finite values.")
+    if np.any(returns < -1.0):
+        raise ValueError("simple returns cannot be below -1.0.")
+    return np.cumprod(1.0 + returns)
 
 def backtest_summary(backtest_result: dict) -> str:
     """
@@ -207,7 +245,9 @@ def backtest_summary(backtest_result: dict) -> str:
     strategy_returns[buy_mask]  =  actual[buy_mask]
     strategy_returns[sell_mask] = -actual[sell_mask]
 
-    sr = sharpe_ratio(strategy_returns[strategy_returns != 0])
+    # Keep every test period in the risk calculation. HOLD and halted
+    # periods have zero strategy return but still belong to the time series.
+    sr = sharpe_ratio(strategy_returns)
     cum = cumulative_returns(strategy_returns)
     mdd = max_drawdown(cum)
 
@@ -227,7 +267,7 @@ def backtest_summary(backtest_result: dict) -> str:
         "-" * 50,
         f"  Sharpe ratio         : {sr:.2f}" if not np.isnan(sr) else "  Sharpe ratio         : N/A",
         f"  Max drawdown         : {mdd:.2%}",
-        f"  Cumulative return    : {(cum[-1] - 1):.2%}",
+        f"  Cumulative return    : {(cum[-1] - 1):.2%}" if len(cum) else "  Cumulative return    : N/A",
         "=" * 50,
     ]
     return "\n".join(lines)
