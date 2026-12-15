@@ -1,14 +1,16 @@
 """
 run_benchmark.py
 ----------------
-Download historical market data from Yahoo Finance, fit the SOM trading
-pipeline, and compare SOM against Buy-and-Hold, Moving Average, and Cash.
+Load the frozen original SPY historical price series, fit the existing SOM
+trading pipeline, and compare SOM against Buy-and-Hold, Moving Average, and Cash.
+Only the strategy comparison is produced; no baseline reference workbook is needed.
 
 Run this file from the root of the SOM project:
     python run_benchmark.py
 
-The example uses SPY (SPDR S&P 500 ETF Trust), a liquid US-listed ETF.
-Yahoo Finance's auto-adjusted Close series is used as the price input.
+This reproduction mode deliberately does not download fresh Yahoo Finance data.
+It uses the exact 2,514-observation SPY adjusted-close series from the original
+baseline experiment (12 Dec 2016 to 11 Dec 2026).
 """
 
 from pathlib import Path
@@ -16,7 +18,6 @@ import sys
 
 import numpy as np
 import pandas as pd
-import yfinance as yf
 
 from som_algo_trading import SOMTradingPipeline, TradingConfig
 from som_algo_trading.backtesting import ExecutionConfig
@@ -30,8 +31,11 @@ from som_algo_trading.benchmark import BenchmarkConfig
 # ---------------------------------------------------------------------
 
 TICKER = "SPY"
-PERIOD = "10y"
+PERIOD = "FROZEN_BASELINE"
 INTERVAL = "1d"
+DATA_PATH = Path(__file__).resolve().parent / "data" / "SPY_original_baseline_prices.csv"
+EXPECTED_DATA_SHA256 = "07777605008fcf754b8fe301b551b4b215e5b78784b490fd8673b0db12daccaa"
+EXPECTED_OBSERVATIONS = 2514
 
 # SOM settings. These are the project's existing default-style settings,
 # made explicit so the experiment is reproducible.
@@ -76,7 +80,7 @@ OUTPUT_DIR = Path(__file__).resolve().parent / "benchmark_outputs"
 
 
 # ---------------------------------------------------------------------
-# 2. Download and clean Yahoo Finance data
+# 2. Load and validate the frozen original SPY data
 # ---------------------------------------------------------------------
 
 def download_adjusted_close(
@@ -84,78 +88,75 @@ def download_adjusted_close(
     period: str = PERIOD,
     interval: str = INTERVAL,
 ) -> pd.Series:
-    """Download a single adjusted closing-price series from Yahoo Finance."""
+    """Load the exact frozen SPY adjusted-close series used in the original baseline.
 
-    print(f"Downloading {ticker} from Yahoo Finance ({period}, {interval})...")
+    The function name is retained for compatibility with the original runner.
+    No network request or fresh Yahoo Finance download is performed.
+    """
 
-    data = yf.download(
-        ticker,
-        period=period,
-        interval=interval,
-        auto_adjust=True,
-        progress=False,
-        threads=False,
-    )
-
-    if data is None or data.empty:
-        raise RuntimeError(
-            f"Yahoo Finance returned no data for {ticker}. "
-            "Check the ticker, internet connection, and Yahoo Finance availability."
+    if ticker != "SPY":
+        raise ValueError(
+            "The frozen baseline file is specifically for SPY. "
+            "Use a separate data file and runner for another instrument."
         )
 
-    # yfinance may return either ordinary columns or MultiIndex columns,
-    # depending on its version and download settings.
-    if isinstance(data.columns, pd.MultiIndex):
-        close_columns = [
-            column
-            for column in data.columns
-            if "Close" in tuple(str(part) for part in column)
-        ]
-        if not close_columns:
-            raise KeyError(
-                f"Could not find a Close column in Yahoo Finance data. "
-                f"Available columns: {data.columns.tolist()}"
-            )
+    if not DATA_PATH.exists():
+        raise FileNotFoundError(
+            f"Frozen SPY data not found: {DATA_PATH}\\n"
+            "Place SPY_original_baseline_prices.csv in the project's data/ folder."
+        )
 
-        ticker_matches = [
-            column
-            for column in close_columns
-            if ticker in tuple(str(part) for part in column)
-        ]
-        selected_column = ticker_matches[0] if ticker_matches else close_columns[0]
-        close = data.loc[:, selected_column]
-    else:
-        if "Close" not in data.columns:
-            raise KeyError(
-                f"Yahoo Finance data has no 'Close' column. "
-                f"Available columns: {data.columns.tolist()}"
-            )
-        close = data["Close"]
+    import hashlib
 
-    # A single ticker should resolve to one Series. Guard against unexpected
-    # multi-column output rather than silently choosing the wrong asset.
-    if isinstance(close, pd.DataFrame):
-        if close.shape[1] != 1:
-            raise ValueError(
-                "Expected one closing-price column, but received multiple."
-            )
-        close = close.iloc[:, 0]
+    actual_sha256 = hashlib.sha256(DATA_PATH.read_bytes()).hexdigest()
+    if actual_sha256 != EXPECTED_DATA_SHA256:
+        raise ValueError(
+            "Frozen SPY dataset checksum mismatch. The file may have been "
+            "edited or replaced.\\n"
+            f"Expected: {EXPECTED_DATA_SHA256}\\n"
+            f"Received: {actual_sha256}"
+        )
 
-    close = close.astype(float).sort_index()
+    print("Loading frozen original SPY data (no Yahoo Finance download)...")
+    data = pd.read_csv(DATA_PATH, parse_dates=["Date"])
+
+    required = {"Date", "Adjusted Close"}
+    if not required.issubset(data.columns):
+        raise ValueError(
+            f"Frozen data must contain columns {sorted(required)}. "
+            f"Found: {data.columns.tolist()}"
+        )
+
+    data = data.loc[:, ["Date", "Adjusted Close"]].dropna()
+    data = data.sort_values("Date").reset_index(drop=True)
+
+    if data["Date"].duplicated().any():
+        raise ValueError("Frozen SPY data contains duplicate dates.")
+
+    close = pd.Series(
+        data["Adjusted Close"].to_numpy(dtype=float),
+        index=pd.DatetimeIndex(data["Date"]),
+        name="adjusted_close",
+    )
     close = close.replace([np.inf, -np.inf], np.nan).dropna()
     close = close[close > 0.0]
-    close.name = "adjusted_close"
 
-    if len(close) < 300:
+    if len(close) != EXPECTED_OBSERVATIONS:
         raise ValueError(
-            f"Only {len(close)} valid observations were downloaded. "
-            "At least 300 are required for this example."
+            f"Expected {EXPECTED_OBSERVATIONS:,} frozen observations, "
+            f"but found {len(close):,}."
         )
 
+    if close.index[0].date().isoformat() != "2016-12-12":
+        raise ValueError("Unexpected first date in frozen SPY dataset.")
+    if close.index[-1].date().isoformat() != "2026-12-11":
+        raise ValueError("Unexpected last date in frozen SPY dataset.")
+
     print(
-        f"Downloaded {len(close):,} observations "
+        f"Verified {len(close):,} observations "
         f"from {close.index[0].date()} to {close.index[-1].date()}."
     )
+    print(f"Dataset SHA-256: {actual_sha256}")
     return close
 
 
@@ -193,8 +194,9 @@ def main() -> None:
     summary = pd.DataFrame.from_dict(comparison.summary, orient="index")
     summary.index.name = "strategy"
 
-    # Save the unrounded numeric metrics for later analysis.
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Save the unrounded numeric metrics for later analysis.
     file_stem = f"{TICKER.replace('^', '')}_strategy_comparison"
     summary_path = OUTPUT_DIR / f"{file_stem}.csv"
     excel_path = OUTPUT_DIR / f"{file_stem}.xlsx"
@@ -208,9 +210,12 @@ def main() -> None:
             "Setting": [
                 "Ticker",
                 "Price field",
+                "Data source",
+                "Data mode",
                 "Period",
                 "Interval",
-                "Downloaded observations",
+                "Observations", 
+                "Dataset SHA-256",
                 "Sample start",
                 "Sample end",
                 "Training ratio",
@@ -229,9 +234,12 @@ def main() -> None:
             "Value": [
                 TICKER,
                 "Auto-adjusted Close",
+                "Frozen original baseline CSV",
+                "Fixed historical dataset; no network download",
                 PERIOD,
                 INTERVAL,
                 len(close_prices),
+                EXPECTED_DATA_SHA256,
                 str(close_prices.index[0].date()),
                 str(close_prices.index[-1].date()),
                 TRADING_CONFIG.train_ratio,
@@ -303,8 +311,10 @@ def main() -> None:
 
     print("\nExperiment details")
     print(f"Ticker:                 {TICKER}")
-    print(f"Price field:            auto-adjusted Close")
-    print(f"Downloaded observations:{len(close_prices):>8,}")
+    print(f"Price field:            frozen adjusted Close")
+    print(f"Data source:            {DATA_PATH}")
+    print(f"Observations:           {len(close_prices):>8,}")
+    print(f"Dataset SHA-256:        {EXPECTED_DATA_SHA256}")
     print(f"Sample start:           {close_prices.index[0].date()}")
     print(f"Sample end:             {close_prices.index[-1].date()}")
     print(f"Training ratio:         {TRADING_CONFIG.train_ratio:.0%}")
@@ -322,14 +332,13 @@ def main() -> None:
     print(f"Initial capital:        {EXECUTION_CONFIG.initial_capital:,.2f}")
     print(f"\nSaved CSV comparison to:\n{summary_path}")
     print(f"Saved Excel workbook to:\n{excel_path}")
-    print(
-        "Excel sheets: Strategy Comparison, Experiment Details, and Price History."
-    )
+    print("Excel sheets: Strategy Comparison, Experiment Details, and Price History.")
 
     print(
         "\nReminder: this is a fixed chronological holdout comparison, "
-        "not walk-forward retraining. The transaction-cost and slippage "
-        "inputs are illustrative assumptions."
+        "not walk-forward retraining. This run uses the frozen original SPY "
+        "price series and does not download fresh Yahoo Finance data. "
+        "The transaction-cost and slippage inputs are illustrative assumptions."
     )
 
 
