@@ -20,12 +20,11 @@ The project includes data engineering, SOM training and inference, anomaly gatin
 8. [Backtesting and Portfolio Accounting](#backtesting-and-portfolio-accounting)
 9. [Strategy Benchmarking](#strategy-benchmarking)
 10. [Baseline SPY Experiment](#baseline-spy-experiment)
-11. [Reproducing Daily Empirical Diagnostics](#reproducing-daily-empirical-diagnostics)
-12. [Saving and Loading a Trained Pipeline](#saving-and-loading-a-trained-pipeline)
-13. [Visualisations](#visualisations)
-14. [Running the Tests](#running-the-tests)
-15. [Current Scope and Future Work](#current-scope-and-future-work)
-16. [Disclaimer](#disclaimer)
+11. [Saving and Loading a Trained Pipeline](#saving-and-loading-a-trained-pipeline)
+12. [Visualisations](#visualisations)
+13. [Running the Tests](#running-the-tests)
+14. [Current Scope and Future Work](#current-scope-and-future-work)
+15. [Disclaimer](#disclaimer)
 
 ---
 
@@ -84,8 +83,13 @@ The target is the return immediately following the feature window. The signal ge
 
 ## Project Structure
 
-```text 
+```text
 som_algo_trading/
+|
+|-- data/                             # Frozen adjusted-price datasets
+|   `-- TOPIX_1306_adjusted_close.csv # Created by the market-data downloader
+|
+|-- benchmark_outputs/                # CSV and Excel experiment results
 |
 |-- som_algo_trading/                 # Main Python package
 |   |-- __init__.py
@@ -101,28 +105,16 @@ som_algo_trading/
 |   |-- benchmark.py                  # Executable benchmark strategies
 |   `-- utils.py                      # Shared utilities and plotting
 |
-|-- tests/
-|   |-- conftest.py
-|   |-- test_data.py
-|   |-- test_som.py
-|   |-- test_forecaster.py
-|   |-- test_pipeline.py
-|   |-- test_backtesting.py
-|   |-- test_portfolio.py
-|   |-- test_evaluation.py
-|   |-- test_benchmark.py
-|   `-- test_utils.py
+|-- tests/                            # Automated test suite
 |
-|-- benchmark_outputs/
-|   |-- SPY_strategy_comparison.csv
-|   |-- SPY_strategy_comparison.xlsx
-|   |-- SPY_empirical_diagnostics.xlsx
-|   `-- SPY_subperiod_analysis.xlsx
-|
-|-- run_benchmark.py                  # Downloads data and runs the SPY baseline comparison
-|-- run_empirical_diagnostics.py       # Reconstructs daily diagnostics from the saved baseline workbook
+|-- download_market_data.py           # General Yahoo Finance data downloader
+|-- run_benchmark.py                  # SPY benchmark experiment
+|-- run_benchmark_topix.py             # TOPIX 1306.T benchmark experiment
+|-- run_empirical_diagnostics.py       # SPY empirical diagnostics
+|-- README_REPRODUCTION.txt            # Reproduction notes and workflow
 |-- requirements.txt
 |-- setup.py
+|-- .gitignore
 `-- README.md
 ```
 
@@ -183,7 +175,7 @@ The core requirements include:
 | `matplotlib` | Optional visualisations |
 | `pytest`, `pytest-cov` | Testing and coverage |
 
-The `run_benchmark.py` example additionally uses `pandas`, `yfinance`, and `openpyxl` to download SPY data and write CSV/Excel outputs. Install them if they are not already available:
+The data-download and experiment scripts also use `pandas`, `yfinance`, and `openpyxl` to retrieve market data and write CSV/Excel outputs. Install them if they are not already available:
 
 ```bash
 pip install pandas yfinance openpyxl
@@ -205,25 +197,71 @@ python -c "from som_algo_trading import SOMTradingPipeline, TradingConfig; print
 
 ## Quick Start
 
-The repository's primary runnable workflow is the SPY baseline experiment. It downloads daily adjusted SPY prices, fits the SOM pipeline, evaluates the SOM strategy against the Buy-and-Hold, Moving Average and Cash benchmarks, and saves the comparison outputs.
+For the SPY experiment, run `run_benchmark.py`. To download a frozen adjusted-price CSV, first edit the ticker settings inside `download_market_data.py` and run that script. For the TOPIX 1306.T comparison, use `run_benchmark_topix.py` after downloading the TOPIX dataset.
 
-From the project root:
+---
+
+
+### Downloading market data with Yahoo Finance
+
+The project includes one general-purpose downloader: `download_market_data.py`. It downloads daily data through `yfinance`, selects Yahoo Finance's `Adj Close` field, validates the returned observations, and writes exactly one CSV file to `data/` with the columns `Date` and `adjusted_close`.
+
+Run it from the project root:
 
 ```bash
-pip install -r requirements.txt
-pip install pandas yfinance openpyxl
-python run_benchmark.py
+python download_market_data.py
 ```
 
-The comparison files are written to `benchmark_outputs/`. To reproduce the daily signal, position, return and equity diagnostics from the saved baseline workbook, run:
+The ticker is controlled directly inside `download_market_data.py`. Open the file and edit the `TICKER` value in the **USER SETTINGS** section. For example:
+
+```python
+TICKER = "1306.T"   # TOPIX ETF
+# TICKER = "SPY"    # S&P 500 ETF
+# TICKER = "^N225"  # Nikkei 225 index
+```
+
+Save the file and run the same command each time:
 
 ```bash
+python download_market_data.py
+```
+
+You can also customise `START_DATE`, `END_DATE`, `DATA_DIR`, and `MIN_OBSERVATIONS` in that same section. Set `START_DATE = None` to request all available Yahoo Finance history; `END_DATE = None` uses the latest available trading session. No command-line ticker argument is used.
+
+The output filename is generated from the ticker. The established TOPIX filename is preserved for compatibility:
+
+| Yahoo Finance ticker | Output file |
+|---|---|
+| `1306.T` | `data/TOPIX_1306_adjusted_close.csv` |
+| `SPY` | `data/SPY_adjusted_close.csv` |
+| `^N225` | `data/N225_adjusted_close.csv` |
+| `AAPL` | `data/AAPL_adjusted_close.csv` |
+
+The downloader checks that the response is non-empty, dates are unique and chronological, adjusted prices are numeric and positive, and the minimum observation count is met. It reports the date range and SHA-256 checksum. It also flags absolute daily adjusted returns of 15% or more for review. Extreme observations are retained; they are not automatically deleted, winsorised, or interpolated. The downloader saves only one CSV dataset per execution.
+
+The downloader stores adjusted closing prices, not daily returns. The SOM data-engineering module subsequently calculates daily returns, constructs the 30-return windows, aligns each window with its next-period return, performs the chronological split and fits the scaler on training observations only.
+
+### Running the experiment scripts
+
+Run these commands from the project root:
+
+```bash
+# SPY benchmark experiment (downloads SPY directly in the runner)
+python run_benchmark.py
+
+# Download/freeze the dataset for the ticker configured inside download_market_data.py
+python download_market_data.py
+
+# Run the TOPIX 1306.T SOM and benchmark comparison
+python run_benchmark_topix.py
+
+# Run the SPY empirical diagnostics
 python run_empirical_diagnostics.py
 ```
 
-The diagnostics script requires `benchmark_outputs/SPY_strategy_comparison.xlsx` to exist first. For a different asset or a custom price series, continue to [Using Your Own Data](#using-your-own-data).
+`run_benchmark_topix.py` is specifically configured for ticker `1306.T` and expects `data/TOPIX_1306_adjusted_close.csv` when using the frozen-data path. Downloading a different ticker does not automatically reconfigure this TOPIX runner; a matching experiment runner must be configured for that asset before using its dataset.
 
----
+The TOPIX runner writes its comparison files to `benchmark_outputs/`, including `TOPIX_1306_strategy_comparison.csv` and `TOPIX_1306_strategy_comparison.xlsx`. The SPY runner writes its corresponding SPY comparison outputs to the same directory.
 
 ## Using Your Own Data
 
@@ -432,7 +470,7 @@ The baseline uses a 20-day short SMA and a 50-day long SMA, calculated from orig
 SMA_{20,t} = \frac{1}{20}\sum_{j=0}^{19}P_{t-j}, \qquad
 SMA_{50,t} = \frac{1}{50}\sum_{j=0}^{49}P_{t-j}.
 \]
-  
+
 - BUY when `SMA20 > SMA50`.
 - SELL when `SMA20 <= SMA50`; this exits to cash and does not open a short position.
 - The averages use information available at the decision close, including the decision close itself.
@@ -526,80 +564,6 @@ The subperiod analysis also showed that the SOM-versus-Buy-and-Hold return advan
 
 These findings support a positive result for this baseline sample, but they do **not** establish persistent predictive superiority, statistical significance, or generalisability to other assets and periods. The experiment is a single fixed holdout evaluation.
 
-
----
-
-## Reproducing Daily Empirical Diagnostics
-
-The repository includes `run_empirical_diagnostics.py`, a post-baseline analysis script for reproducing the daily diagnostics used to interpret the SPY baseline experiment.
-
-The script does not introduce a new trading strategy, change SOM thresholds, optimise parameters, or perform walk-forward retraining. It reconstructs the existing fixed-holdout experiment and exports its intermediate daily outputs for inspection.
-
-### What the script does
-
-1. Reads the saved baseline workbook and uses its `Price History` sheet as the input price series.
-2. Fits the existing SOM pipeline with the baseline configuration: 30-return windows, a 10 × 10 SOM, 10,000 iterations, an 80% training ratio and random seed 42.
-3. Calls the existing pipeline signal-diagnostic and benchmark-comparison methods.
-4. Reuses the existing backtesting, portfolio and evaluation engines to obtain positions, returns, transaction costs, equity curves and drawdowns.
-5. Compares reconstructed summary metrics with the saved baseline results.
-6. Exports the daily diagnostics to a separate Excel workbook.
-
-### Prerequisite
-
-First run `run_benchmark.py`, or make sure the baseline workbook already exists at:
-
-```text
-benchmark_outputs/SPY_strategy_comparison.xlsx
-```
-
-The diagnostics script reads the saved price history from this workbook. It does **not** download fresh Yahoo Finance data itself. This keeps the reconstruction tied to the saved baseline data snapshot.
-
-### Run the diagnostics
-
-From the repository root:
-
-```bash
-python run_empirical_diagnostics.py
-```
-
-The script creates or replaces:
-
-```text
-benchmark_outputs/SPY_empirical_diagnostics.xlsx
-```
-
-### Workbook contents
-
-The diagnostics workbook preserves the three original baseline sheets and adds the following sheets:
-
-| Worksheet | Contents |
-|---|---|
-| `Strategy Comparison` | Original baseline performance comparison |
-| `Experiment Details` | Original experiment settings |
-| `Price History` | Saved adjusted SPY prices used for reconstruction |
-| `Reconstructed Summary` | Performance metrics recalculated through the current pipeline |
-| `Baseline Reconciliation` | Original versus reconstructed metrics and their differences |
-| `Daily SOM Signals` | Decision date, return date, realised forward return, signal, BMU coordinates, quantisation error, anomaly flag and conditional cluster statistics |
-| `Daily Positions` | Strategy signals, positions and turnover for SOM and the benchmarks |
-| `Daily Returns` | Gross returns, transaction costs and net returns for each strategy |
-| `Equity Curves` | Compounded portfolio values over the test period |
-| `Drawdown Analysis` | Drawdown series for each strategy |
-| `Signal Summary` | BUY / SELL / HOLD counts, anomaly halts, directional signal coverage and accuracy |
-| `Position Summary` | Long, short and cash periods, exposure, entries, exits, reversals and turnover for SOM |
-
-### Important interpretation notes
-
-- The workbook uses the existing fixed chronological holdout. It is not a new independent test sample.
-- Each SOM signal remains aligned with its already-associated subsequent-period return. The script does not apply an additional shift.
-- Anomaly-halted observations are reported as a subset of HOLD observations, not as a fourth mutually exclusive signal.
-- A continuous non-zero position episode is counted as one trade, even if several BUY or HOLD signals occur during that episode.
-- The `Baseline Reconciliation` sheet is an audit aid. Investigate non-zero differences rather than silently treating reconstructed values as identical to the original baseline.
-- The script re-fits the SOM using the saved baseline prices and configured random seed. Reproducibility may still depend on software and numerical-library versions; the reconciliation sheet makes any differences observable.
-
-A supplementary workbook, `benchmark_outputs/SPY_subperiod_analysis.xlsx`, contains a descriptive four-segment chronological analysis of the saved daily portfolio returns and signal outcomes. The 497 test observations are divided into four approximately equal consecutive blocks (125, 124, 124 and 124 observations). Segment performance is compounded from a normalised starting value within each segment. These are descriptive slices of the same original holdout, not four independent out-of-sample tests. The subperiod workbook is a separate analysis output; it is not generated by `run_empirical_diagnostics.py`.
-
-This script and its workbook are for empirical inspection. They are not required to use the core SOM package or generate a live forecast.
-
 ---
 
 ## Saving and Loading a Trained Pipeline
@@ -692,8 +656,7 @@ The suite covers data engineering, SOM training, forecasting, pipeline integrati
 - Portfolio compounding, equity curve and drawdown calculations
 - Strategy-level and trade-level evaluation
 - Buy-and-Hold, Moving Average and Cash benchmark comparison
-- SPY baseline experiment and reproducible daily empirical diagnostics script/workbook
-- Chronological subperiod analysis of the saved daily portfolio-return series
+- SPY baseline experiment and daily/subperiod diagnostic workbooks
 
 ### Future research extensions
 
